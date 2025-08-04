@@ -10,7 +10,9 @@ from werkzeug.utils import secure_filename
 
 from utils import get_mediapipe_pose
 from process_frame import ProcessFrame
+from process_frame_front import ProcessFrameFront
 from thresholds import get_thresholds_beginner, get_thresholds_pro
+from thresholds_front import get_thresholds_beginner_front, get_thresholds_pro_front
 
 # Initialize Flask app
 app = Flask(__name__)
@@ -29,6 +31,7 @@ camera = None
 live_process_frame = None
 pose = get_mediapipe_pose()
 current_exercise_type = 'squat'  # Default exercise type
+current_view_type = 'side'  # Default view type (side or front)
 
 # Routes for traditional Flask templates (legacy)
 @app.route('/legacy')
@@ -83,51 +86,86 @@ def get_exercises():
         ]
     })
 
+@app.route('/api/views', methods=['GET'])
+def get_views():
+    return jsonify({
+        'views': [
+            {'id': 'side', 'name': 'Side View'},
+            {'id': 'front', 'name': 'Front View'}
+        ]
+    })
+
 @app.route('/set_mode', methods=['POST'])
 def set_mode():
-    global live_process_frame, current_exercise_type
+    global live_process_frame, current_exercise_type, current_view_type
     
     mode = request.json.get('mode', 'Beginner')
     exercise_type = request.json.get('exerciseType', 'squat')
+    view_type = request.json.get('viewType', 'side')
+    
     current_exercise_type = exercise_type
+    current_view_type = view_type
     
-    thresholds = get_thresholds_beginner() if mode == 'Beginner' else get_thresholds_pro()
-    live_process_frame = ProcessFrame(thresholds=thresholds, flip_frame=True)
+    if view_type == 'side':
+        # Side view processing
+        thresholds = get_thresholds_beginner() if mode == 'Beginner' else get_thresholds_pro()
+        live_process_frame = ProcessFrame(thresholds=thresholds, flip_frame=True)
+    else:
+        # Front view processing
+        thresholds = get_thresholds_beginner_front() if mode == 'Beginner' else get_thresholds_pro_front()
+        live_process_frame = ProcessFrameFront(thresholds=thresholds, flip_frame=True)
     
-    return jsonify({'status': 'success', 'mode': mode, 'exerciseType': exercise_type})
+    return jsonify({
+        'status': 'success', 
+        'mode': mode, 
+        'exerciseType': exercise_type,
+        'viewType': view_type
+    })
 
 @app.route('/api/video_feed_url')
 def get_video_feed_url():
     exercise_type = request.args.get('exercise', 'squat')
+    view_type = request.args.get('view', 'side')
     return jsonify({
-        'url': f"http://{request.host}/video_feed?exercise={exercise_type}"
+        'url': f"http://{request.host}/video_feed?exercise={exercise_type}&view={view_type}"
     })
 
 def generate_frames():
-    global camera, live_process_frame
+    global camera, live_process_frame, current_view_type
     
     if camera is None:
         camera = cv2.VideoCapture(0)
         camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
         camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
     
-    if live_process_frame is None:
-        # Default to beginner mode if not set
-        thresholds = get_thresholds_beginner()
-        live_process_frame = ProcessFrame(thresholds=thresholds, flip_frame=True)
+    # Initialize the processor based on current view type
+    current_processor = None
+    last_view_type = None
     
     while True:
         success, frame = camera.read()
         if not success:
             break
         
-        # Process frame
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        # Reinitialize processor if view type changed
+        if current_processor is None or last_view_type != current_view_type:
+            if current_view_type == 'side':
+                thresholds = get_thresholds_beginner()
+                current_processor = ProcessFrame(thresholds=thresholds, flip_frame=True)
+            else:
+                # Front view processing
+                thresholds = get_thresholds_beginner_front()
+                current_processor = ProcessFrameFront(thresholds=thresholds, flip_frame=True)
+            last_view_type = current_view_type
         
-        # Here you would use different processing for different exercise types
-        # For now, we'll use the same squat processing for demonstration
-        out_frame, _ = live_process_frame.process(frame, pose)
-        out_frame = cv2.cvtColor(out_frame, cv2.COLOR_RGB2BGR)
+        # Process frame based on view type
+        if current_view_type == 'side':
+            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            out_frame, _ = current_processor.process(frame_rgb, pose)
+            out_frame = cv2.cvtColor(out_frame, cv2.COLOR_RGB2BGR)
+        else:
+            # Front view - pass BGR directly, it handles conversion internally
+            out_frame, _ = current_processor.process(frame, pose)
         
         # Encode as jpeg
         ret, buffer = cv2.imencode('.jpg', out_frame)
@@ -141,18 +179,32 @@ def generate_frames():
 
 @app.route('/video_feed')
 def video_feed():
+    global current_exercise_type, current_view_type
+    
     exercise_type = request.args.get('exercise', 'squat')
-    # In a real implementation, you would handle different exercise types differently
+    view_type = request.args.get('view', 'side')
+    
+    current_exercise_type = exercise_type
+    current_view_type = view_type
+    
     return Response(generate_frames(),
                     mimetype='multipart/x-mixed-replace; boundary=frame')
 
 @app.route('/start_camera')
 def start_camera():
-    global camera, current_exercise_type
+    global camera, current_exercise_type, current_view_type
+    
     current_exercise_type = request.args.get('exercise', 'squat')
+    current_view_type = request.args.get('view', 'side')
+    
     if camera is None:
         camera = cv2.VideoCapture(0)
-    return jsonify({'status': 'started', 'exerciseType': current_exercise_type})
+    
+    return jsonify({
+        'status': 'started', 
+        'exerciseType': current_exercise_type,
+        'viewType': current_view_type
+    })
 
 @app.route('/stop_camera')
 def stop_camera():
@@ -183,9 +235,16 @@ def upload():
         output_filename = f"processed_{exercise_type}_{filename}"
         output_path = os.path.join(app.config['OUTPUT_FOLDER'], output_filename)
         
-        # Get thresholds based on mode
-        thresholds = get_thresholds_beginner() if mode == 'Beginner' else get_thresholds_pro()
-        process_frame = ProcessFrame(thresholds=thresholds)
+        # Get thresholds based on mode and view type
+        view_type = request.form.get('viewType', 'side')
+        
+        if view_type == 'side':
+            thresholds = get_thresholds_beginner() if mode == 'Beginner' else get_thresholds_pro()
+            process_frame = ProcessFrame(thresholds=thresholds)
+        else:
+            # Front view processing
+            thresholds = get_thresholds_beginner_front() if mode == 'Beginner' else get_thresholds_pro_front()
+            process_frame = ProcessFrameFront(thresholds=thresholds)
         
         # Process video file
         cap = cv2.VideoCapture(file_path)
@@ -196,6 +255,9 @@ def upload():
         fourcc = cv2.VideoWriter_fourcc(*'avc1')
         video_output = cv2.VideoWriter(output_path, fourcc, fps, frame_size)
         
+        # Initialize counters and state for the video processing
+        frame_count = 0
+        
         while cap.isOpened():
             ret, frame = cap.read()
             if not ret:
@@ -204,11 +266,13 @@ def upload():
             # Convert frame from BGR to RGB before processing it
             frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             
-            # In a real implementation, you would handle different exercise types differently
+            # Process the frame based on the view type
             out_frame, _ = process_frame.process(frame, pose)
+            frame_count += 1
             
             # Convert back to BGR for writing to video
-            video_output.write(out_frame[..., ::-1])
+            out_frame_bgr = cv2.cvtColor(out_frame, cv2.COLOR_RGB2BGR)
+            video_output.write(out_frame_bgr)
         
         cap.release()
         video_output.release()
@@ -217,7 +281,8 @@ def upload():
             'status': 'success',
             'original': f"/uploads/{filename}",
             'processed': f"/outputs/{output_filename}",
-            'exerciseType': exercise_type
+            'exerciseType': exercise_type,
+            'viewType': view_type
         })
     
     return jsonify({'status': 'error', 'message': 'Failed to process file'})

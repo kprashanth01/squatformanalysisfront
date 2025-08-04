@@ -3,23 +3,29 @@ document.addEventListener('DOMContentLoaded', function() {
     const startButton = document.getElementById('startCamera');
     const stopButton = document.getElementById('stopCamera');
     const modeRadios = document.querySelectorAll('input[name="mode"]');
+    const viewRadios = document.querySelectorAll('input[name="viewType"]');
     
     let isStreamActive = false;
     
     // Set mode and start camera
     function setModeAndStart() {
         const selectedMode = document.querySelector('input[name="mode"]:checked').value;
+        const selectedView = document.querySelector('input[name="viewType"]:checked').value;
         
         fetch('/set_mode', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
             },
-            body: JSON.stringify({mode: selectedMode})
+            body: JSON.stringify({
+                mode: selectedMode,
+                exerciseType: 'squat',
+                viewType: selectedView
+            })
         })
         .then(response => response.json())
         .then(data => {
-            console.log('Mode set to:', data.mode);
+            console.log('Mode set to:', data.mode, 'View:', data.viewType);
             startStream();
         })
         .catch(error => {
@@ -30,11 +36,13 @@ document.addEventListener('DOMContentLoaded', function() {
     // Start video stream
     function startStream() {
         if (!isStreamActive) {
-            fetch('/start_camera')
+            const selectedView = document.querySelector('input[name="viewType"]:checked').value;
+            
+            fetch(`/start_camera?exercise=squat&view=${selectedView}`)
                 .then(response => response.json())
                 .then(data => {
                     if (data.status === 'started') {
-                        videoFeed.src = '/video_feed' + '?t=' + new Date().getTime();
+                        videoFeed.src = `/video_feed?exercise=squat&view=${selectedView}&t=${new Date().getTime()}`;
                         isStreamActive = true;
                     }
                 })
@@ -65,11 +73,20 @@ document.addEventListener('DOMContentLoaded', function() {
     startButton.addEventListener('click', setModeAndStart);
     stopButton.addEventListener('click', stopStream);
     
-    // Mode change handling
+    // Mode and view change handling
     modeRadios.forEach(radio => {
         radio.addEventListener('change', function() {
             if (isStreamActive) {
                 // If stream is active, update the mode
+                setModeAndStart();
+            }
+        });
+    });
+    
+    viewRadios.forEach(radio => {
+        radio.addEventListener('change', function() {
+            if (isStreamActive) {
+                // If stream is active, update the view type
                 setModeAndStart();
             }
         });
